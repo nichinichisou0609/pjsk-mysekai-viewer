@@ -15,6 +15,7 @@ REQUIRED_MASTERDATA_FILES = (
     "mysekaiRankReleases.json",
     "mysekaiSiteLevels.json",
     "mysekaiSiteLayouts.json",
+    "cards.json",
 )
 
 

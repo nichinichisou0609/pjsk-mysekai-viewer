@@ -9,8 +9,8 @@ from typing import Any, Mapping
 
 HOME_API_SITE_ID = 1
 HOME_SITE_IDS = {"outside": 1, "1f": 2, "2f": 3, "3f": 4}
-HOME_LAYOUT_SCHEMA_VERSION = 4
-HOME_RENDERER_VERSION = 48
+HOME_LAYOUT_SCHEMA_VERSION = 5
+HOME_RENDERER_VERSION = 49
 HOME_LAYOUT_TYPES = (
     "floor",
     "rug",
@@ -51,6 +51,8 @@ class HomeFixturePlacement:
     put_type: str = ""
     custom_kind: str = ""
     custom_data: tuple[tuple[str, Any], ...] = ()
+    display_asset_name: str = ""
+    display_trained: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,6 +190,11 @@ def normalize_home_layout(
         for row in masterdata.get("mysekaiCustomFixtures.json", []) or []
         if isinstance(row, Mapping)
     }
+    cards_by_id = {
+        int(row.get("id") or 0): row
+        for row in masterdata.get("cards.json", []) or []
+        if isinstance(row, Mapping)
+    }
 
     placements: list[HomeFixturePlacement] = []
     for group in site.get("mysekaiSiteHousingLayouts", []) or []:
@@ -234,6 +241,7 @@ def normalize_home_layout(
                 ))
                 grid_size = definition.get("gridSize") or {}
                 is_custom = bool(custom_id)
+                card = cards_by_id.get(int(row.get("cardId") or 0), {})
                 placements.append(HomeFixturePlacement(
                     unique_id=unique_id,
                     fixture_id=fixture_id or custom_id,
@@ -258,6 +266,16 @@ def normalize_home_layout(
                     put_type=str(definition.get("mysekaiFixturePutType") or ""),
                     custom_kind="" if array_name == "mysekaiFixtures" else array_name,
                     custom_data=custom_data,
+                    display_asset_name=(
+                        str(card.get("assetbundleName") or "")
+                        if array_name == "mysekaiCanvases"
+                        else ""
+                    ),
+                    display_trained=(
+                        bool(row.get("isSpecialTraining"))
+                        if array_name == "mysekaiCanvases"
+                        else False
+                    ),
                 ))
 
     placements.sort(key=lambda row: (

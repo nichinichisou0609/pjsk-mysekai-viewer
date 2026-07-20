@@ -49,6 +49,8 @@ HOME_RENDER_ROOM_COMMON_PATH = "mysekai/site/my_room_asset/common"
 HOME_RENDER_FIXTURE_PREFIX = "mysekai/fixture"
 HOME_RENDER_EXPORTER_VERSION = 11
 HOME_RENDER_FIELD_EXPORTER_VERSION = 13
+CANVAS_FIXTURE_IDS = frozenset(range(439, 445))
+CANVAS_TEXTURE_CACHE_VERSION = 1
 HOME_GRASS_TEXTURE_NAMES = (
     "tex_site_base_grasslands_grass01",
     "tex_site_base_grasslands_grass02",
@@ -70,6 +72,29 @@ _FOLIAGE_MATERIAL_TOKENS = (
     "clover",
 )
 _DEPENDENCY_KEYS = ("dependencies", "dependencyBundleNames", "deps")
+
+
+def _canvas_texture_reference(
+    placement: HomeFixturePlacement,
+) -> tuple[str, str] | None:
+    fixture_id = int(placement.fixture_id)
+    asset_name = str(placement.display_asset_name or "").strip()
+    if fixture_id not in CANVAS_FIXTURE_IDS or not asset_name:
+        return None
+    status = "after_training" if placement.display_trained else "normal"
+    if fixture_id in {439, 442}:
+        return "thumbnail/chara", f"{asset_name}_{status}"
+    if fixture_id in {441, 444}:
+        return f"character/member_small/{asset_name}", f"card_{status}"
+    return f"character/member_cutout/{asset_name}", status
+
+
+def _canvas_bundle_roots(layout: HomeLayout) -> tuple[str, ...]:
+    return tuple(sorted({
+        reference[0]
+        for placement in layout.fixtures
+        if (reference := _canvas_texture_reference(placement)) is not None
+    }))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1602,6 +1627,7 @@ async def ensure_home_render_bundles(
             f"mysekai/site/field/my_room_asset/skin/{wall[2]}",
             *(f"{HOME_RENDER_FIXTURE_PREFIX}/{name}" for name in sorted({row.asset_name for row in layout.fixtures if row.asset_name})),
         )
+    roots = tuple(dict.fromkeys((*roots, *_canvas_bundle_roots(layout))))
     resolving: set[str] = set()
     closure_cache: dict[str, tuple[str, ...]] = {}
 
@@ -1793,6 +1819,171 @@ def _fixture_material(
             "fresnel_power": TRANSPARENT_BLOCK_FRESNEL_POWER,
         })
     return material
+
+
+def _cached_canvas_texture_is_valid(path: Path) -> bool:
+    try:
+        with Image.open(path) as image:
+            image.verify()
+        return path.stat().st_size > 64
+    except (OSError, ValueError):
+        return False
+
+
+def _extract_canvas_textures(
+    layout: HomeLayout,
+    bundles: HomeRenderBundleSet,
+    output_dir: Path,
+    *,
+    loader: Callable[..., Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    requests: dict[tuple[str, str], list[str]] = {}
+    for placement in layout.fixtures:
+        reference = _canvas_texture_reference(placement)
+        if reference is not None:
+            requests.setdefault(reference, []).append(placement.unique_id)
+    if not requests:
+        return {}
+    if loader is None:
+        try:
+            import UnityPy
+        except ImportError as exc:  # pragma: no cover
+            raise AssetUnavailable("UnityPy is required to export canvas cards") from exc
+        UnityPy.config.FALLBACK_UNITY_VERSION = "2022.3.21f1"
+        loader = UnityPy.load
+
+    cache_root = (
+        bundles.root.parent
+        / f"canvas_textures-v{CANVAS_TEXTURE_CACHE_VERSION}"
+    )
+    cached_paths: dict[tuple[str, str], Path] = {}
+    missing_by_bundle: dict[str, set[str]] = {}
+    for bundle_path, texture_name in requests:
+        identity = hashlib.sha256(
+            f"{bundle_path}\0{texture_name}".encode("utf-8")
+        ).hexdigest()
+        path = cache_root / f"{identity}.png"
+        if _cached_canvas_texture_is_valid(path):
+            cached_paths[(bundle_path, texture_name)] = path
+        else:
+            path.unlink(missing_ok=True)
+            missing_by_bundle.setdefault(bundle_path, set()).add(texture_name)
+
+    for bundle_path, texture_names in missing_by_bundle.items():
+        if bundle_path not in bundles.closures:
+            continue
+        environment = _load_environment(loader, tuple(
+            bundles.bundle_bytes(item)
+            for item in bundles.bundle_group(bundle_path)
+        ))
+        available: dict[str, Any] = {}
+        for obj in getattr(environment, "objects", ()):
+            if _type_name(obj) != "Texture2D":
+                continue
+            texture = _read(obj)
+            name = str(getattr(texture, "m_Name", "")) if texture is not None else ""
+            if name in texture_names:
+                available[name] = texture
+        for texture_name in texture_names:
+            texture = available.get(texture_name)
+            if texture is None or (png := _texture_png(texture)) is None:
+                continue
+            identity = hashlib.sha256(
+                f"{bundle_path}\0{texture_name}".encode("utf-8")
+            ).hexdigest()
+            path = cache_root / f"{identity}.png"
+            _atomic_write(path, png)
+            cached_paths[(bundle_path, texture_name)] = path
+
+    manifests: dict[str, dict[str, Any]] = {}
+    staged: dict[tuple[str, str], dict[str, Any]] = {}
+    for reference, unique_ids in requests.items():
+        path = cached_paths.get(reference)
+        if path is None or not _cached_canvas_texture_is_valid(path):
+            continue
+        manifest = staged.get(reference)
+        if manifest is None:
+            png = path.read_bytes()
+            digest = hashlib.sha256(png).hexdigest()
+            uri = f"texture/{digest}.png"
+            target = output_dir / uri
+            if not target.is_file():
+                _atomic_write(target, png)
+            with Image.open(io.BytesIO(png)) as image:
+                width, height = image.size
+            manifest = {
+                "texture_id": digest,
+                "name": reference[1],
+                "uri": uri,
+                "width": int(width),
+                "height": int(height),
+            }
+            staged[reference] = manifest
+        for unique_id in unique_ids:
+            manifests[unique_id] = manifest
+    return manifests
+
+
+def _apply_canvas_texture(
+    node: Mapping[str, Any],
+    placement: HomeFixturePlacement,
+    texture: Mapping[str, Any] | None,
+    meshes: dict[str, dict[str, Any]],
+    materials: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    result = dict(node)
+    if texture is None or int(placement.fixture_id) not in CANVAS_FIXTURE_IDS:
+        return result
+    source_mesh = meshes.get(str(result.get("mesh_id") or ""))
+    if source_mesh is None:
+        return result
+    overrides: dict[str, str] = {}
+    for submesh in source_mesh.get("submeshes", ()):
+        source_id = str(submesh.get("material_id") or "")
+        source = materials.get(source_id)
+        material_name = str((source or {}).get("name") or "").lower()
+        if source is None or "canvas" not in material_name or "_main" not in material_name:
+            continue
+        material = dict(source)
+        material.update({
+            "texture_uri": str(texture["uri"]),
+            "texture_name": str(texture["name"]),
+            "color": [1.0, 1.0, 1.0, 1.0],
+            "transparent": True,
+            "alpha_cutoff": 0.02,
+            "double_sided": False,
+        })
+        material.pop("material_id", None)
+        material_id = hashlib.sha256(json.dumps(
+            material,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()).hexdigest()
+        material["material_id"] = material_id
+        materials[material_id] = material
+        overrides[source_id] = material_id
+    if not overrides:
+        return result
+    mesh = dict(source_mesh)
+    mesh["submeshes"] = [
+        {
+            **dict(submesh),
+            "material_id": overrides.get(
+                str(submesh.get("material_id") or ""),
+                submesh.get("material_id"),
+            ),
+        }
+        for submesh in source_mesh.get("submeshes", ())
+    ]
+    mesh_id = hashlib.sha256(json.dumps({
+        "source": source_mesh.get("mesh_id"),
+        "canvas_texture": str(texture.get("texture_id") or texture.get("uri")),
+        "overrides": sorted(overrides.items()),
+    }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    mesh["mesh_id"] = mesh_id
+    meshes[mesh_id] = mesh
+    result["mesh_id"] = mesh_id
+    return result
 
 
 @dataclass(slots=True)
@@ -2312,6 +2503,12 @@ def export_home_scene(
     materials: dict[str, dict[str, Any]] = {}
     nodes: list[dict[str, Any]] = []
     degraded: set[str] = set()
+    canvas_textures = _extract_canvas_textures(
+        layout,
+        bundles,
+        output_dir,
+        loader=loader,
+    )
     sunny_background = _sunny_sky_background(bundles, loader=loader)
     if sunny_background is None:
         # Preserve a pleasant result if a future bundle changes the ramp
@@ -2464,6 +2661,13 @@ def export_home_scene(
                 meshes,
                 materials,
             )
+            placed = _apply_canvas_texture(
+                placed,
+                placement,
+                canvas_textures.get(placement.unique_id),
+                meshes,
+                materials,
+            )
             placed["name"] = f"{placement.unique_id}:{node.get('name', placement.asset_name)}"
             nodes.append(placed)
     manifest = HomeSceneManifest(
@@ -2602,6 +2806,12 @@ def export_room_scene(
     materials: dict[str, dict[str, Any]] = {}
     nodes: list[dict[str, Any]] = []
     degraded: set[str] = set()
+    canvas_textures = _extract_canvas_textures(
+        layout,
+        bundles,
+        output_dir,
+        loader=loader,
+    )
 
     common = exports[HOME_RENDER_ROOM_COMMON_PATH]
     floor_skin = exports[roots[2]]
@@ -2684,20 +2894,32 @@ def export_room_scene(
             rendered["visibility_group"] = "wall_front"
         nodes.append(rendered)
 
-    # The selected wall skin contains the door mesh and its stencil.  The
-    # game parents it under the entrance's Loc_door transform; the native
-    # scene uses the equivalent centered front-wall transform.
+    # The selected wall skin contains the visible door and a stencil mesh.
+    # Match the client preview placement at the front-right wall.  Keeping the
+    # stencil is essential: without it the wallpaper is rendered in front of
+    # the door and makes the entrance appear to be missing.
+    seen_door_parts: set[tuple[str, bool]] = set()
     for source_node in wall_skin.nodes:
         source_name = str(source_node.get("name") or "").lower()
-        if "shadow" in source_name or "stencil" in source_name:
+        if "shadow" in source_name:
             continue
+        is_stencil = "stencil" in source_name
+        identity = (str(source_node.get("mesh_id") or ""), is_stencil)
+        if identity in seen_door_parts:
+            continue
+        seen_door_parts.add(identity)
         rendered = _scale_scene_root(source_node)
         rendered["position"] = [
-            float(rendered.get("position", [0.0, 0.0, 0.0])[0]),
+            float(layout.width) / 2.0 - 2.0,
             float(rendered.get("position", [0.0, 0.0, 0.0])[1]),
-            float(layout.depth) / 2.0 - 0.05,
+            float(layout.depth) / 2.0 - 0.01,
         ]
         rendered["visibility_group"] = "wall_front"
+        if is_stencil:
+            rendered["name"] = "room-door-stencil"
+            rendered["stencil_mask"] = True
+        else:
+            rendered["name"] = "room-door"
         nodes.append(rendered)
 
     # Only renderable room-environment nodes are considered here.
@@ -2751,6 +2973,19 @@ def export_room_scene(
                 nodes.append(placed)
                 continue
             placed = _compose_y_placement(source_node, transform)
+            placed = _apply_texture_variant(
+                placed,
+                placement.texture_id,
+                meshes,
+                materials,
+            )
+            placed = _apply_canvas_texture(
+                placed,
+                placement,
+                canvas_textures.get(placement.unique_id),
+                meshes,
+                materials,
+            )
             placed["name"] = f"{placement.unique_id}:{source_node.get('name', placement.asset_name)}"
             placed["visibility_group"] = group
             nodes.append(placed)
