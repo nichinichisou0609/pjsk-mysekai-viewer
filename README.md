@@ -64,6 +64,36 @@ cd /root/pjsk-mysekai-viewer
 uv run python app.py
 ```
 
+## 渲染性能开关
+
+以下环境变量由 Rust native renderer 读取：
+
+| 变量 | 默认值 | 可选值与用途 |
+| --- | --- | --- |
+| `PJSK_GIF_MODE` | `global-lut` | `global-lut` 使用全局 Wu 调色板与 RGB565 LUT；`legacy` 恢复逐帧量化 |
+| `PJSK_GIF_PALETTE_COLORS` | 全局模式 `64`，legacy `196` | `2..256` |
+| `PJSK_GIF_GLOBAL_SAMPLE_STRIDE` | `16` | 全局调色板采样步长，`1..64` |
+| `PJSK_OUTPUT_CODEC` | `gif` | `gif` 或 `x264`/`h264`/`mp4` |
+| `PJSK_X264_THREADS` | `1` | x264 编码线程数，`1..64` |
+| `PJSK_FFMPEG_BIN` | `ffmpeg` | FFmpeg 可执行文件路径 |
+| `PJSK_TEXTURE_FILTER` | `trilinear` | `trilinear`、`bilinear` 或 `nearest` |
+| `PJSK_FAST_SHADING` | 关闭 | `1` 启用常量三角形着色 |
+| `PJSK_RASTER_SIMD` | 关闭 | `1` 启用 x86_64 SSE2 四像素 coverage/depth 预判 |
+| `PJSK_SCANLINE_SPANS` | 关闭 | `1` 启用 scanline span 裁剪 |
+| `PJSK_RASTER_COUNTERS` | 关闭 | `1` 收集 fragment 统计，仅建议性能分析时使用 |
+
+`global-lut`、`bilinear`/`nearest`、fast shading 和 scanline/SIMD 组合可能改变像素。
+`PJSK_OUTPUT_CODEC=x264` 目前是 native renderer 与性能工具的可选输出；HTTP
+`/render-gif` 仍按 GIF 校验并返回文件，不应在未接入 MP4 响应契约时对服务全局启用 x264。
+
+例如，以单线程 x264 运行 native renderer：
+
+```bash
+PJSK_OUTPUT_CODEC=x264 PJSK_X264_THREADS=1 \
+  native-renderer/target/release/pjsk-mysekai-raster \
+  --scene /path/to/native_scene.json --output /tmp/home.mp4
+```
+
 ## 请求与返回
 
 请求：
