@@ -1,0 +1,60 @@
+server:
+  host: 127.0.0.1
+  port: 8810
+  public_base_url: http://xxx:8810
+
+paths:
+  data_root: /root/pjsk-mysekai-viewer/data
+
+game_api:
+  target_home_url: http://xxx:9999/api/{region}/mysekai/{target_user_id}
+
+versions:
+  cn:
+    file: /xxx/xxx/xxx/appHash/cn/appHash.json
+  jp:
+    file: /xxx/xxx/xxx/appHash/jp/appHash.json
+
+masterdata:
+  cn:
+    base_url: https://xxx/sekai-sc-master-db/
+  jp:
+    base_url: https://xxx/sekai-master-db/
+
+assets:
+  common:
+    aes_key: "xxx"
+    aes_iv: "xxx"
+    download_concurrency: 8
+    retry_attempts: 4
+    retry_initial_backoff_ms: 1000
+    retry_max_backoff_ms: 4000
+    chunk_size: 262144
+  cn:
+    provider: nuverse
+    version_url: https://xxx/xxx/xx/xxx/version
+    info_url: https://xxx/xxx/xxx/AssetBundleInfoNew.json
+    bundle_url: https://xxx/AssetBundle/{app_version}/Release/cn_online/{download_path}/{bundle_name}
+  jp:
+    provider: colorful_palette
+    app_info_url: https://xxx/{app_version}/{app_hash}
+    info_url: https://xxx/api/version/{asset_version}/{asset_hash}/os/{os}
+    bundle_url: https://xxx/{asset_version}/{asset_hash}/{os}/{bundle_path}
+    secondary_bundle_url: https://xxx/{asset_version}/{asset_hash}/{os}/{bundle_path}
+    os: ios
+    cookie: ""
+    cookie_bootstrap_url: https://xxx/api/signature
+    cookie_refresh_margin_seconds: 300
+
+renderer:
+  timeout_seconds: 240
+  error_cache_seconds: 60
+  workers: 3
+  max_jobs: 3
+  two_frame_pipeline: true
+  indoor_render_size: 960
+  indoor_output_size: 720
+  outer_prerender: true
+  outer_prerender_regions: [cn, jp]
+  outer_frame_cache_compression_level: 3
+  native_binary: /root/pjsk-mysekai-viewer/native-renderer/target/release/pjsk-mysekai-raster

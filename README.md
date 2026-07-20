@@ -1,0 +1,105 @@
+# pjsk-mysekai-viewer
+
+根据用户 UID 获取国服或日服 MySekai Home 布局，并生成 360° 俯拍环视 GIF 的 HTTP 服务。
+
+## 处理流程
+
+```text
+game API Home 数据
+  -> Python 布局规范化与 Unity AssetBundle 导出
+  -> 用户 native_scene.json + 共享 Rank 外圈场景
+  -> Rust 复用外圈 RGBA/深度帧缓存并光栅化用户内容
+  -> 720×720 RGBA
+  -> 自适应调色板量化
+  -> 720×720、25 FPS、6 秒 GIF
+```
+
+## 效果展示
+
+| 室外 Site | 1F |
+| --- | --- |
+| ![室外](assets/showcase-outdoor.png) | ![1F](assets/showcase-1f.png) |
+
+## 注意事项
+
+本项目完全由 AI 辅助生成。代码可能存在错误或逻辑漏洞；部署前请自行审查和测试，使用风险由部署者承担。
+
+## 功能
+
+- `POST /render-gif`：直接返回 GIF 文件。
+- `POST /render-gif-url`：返回可下载的 GIF URL。
+- `GET /gif/{cache_token}`：下载已生成的 GIF。
+- `GET /health`：返回服务状态、Rust 渲染器版本和并发配置。
+- 默认输出 720×720、150 帧、25 FPS、6 秒的完整环视 GIF。
+- 请求字段 `site` 可设为 `1f`、`2f`、`3f` 生成对应房间楼层。
+- 支持最多 3 个 Rust worker 并发和可配置的两帧渲染/编码流水线。
+- Rank 1–5 的室外围景按版本共享，并预渲染颜色与深度；家具仍按深度与外圈正确遮挡。
+- 按 Home 布局缓存场景、纹理 atlas 和渲染结果。
+
+## 部署
+
+运行环境：Python 3.12、Rust 1.97.1、Cargo 和 `uv`。
+
+```bash
+cd /root/pjsk-mysekai-viewer
+uv sync
+
+cd native-renderer
+cargo build --release
+
+cd ..
+cp config.example.yaml config.yaml
+# 根据实际环境填写 config.yaml
+```
+
+资源接口、CDN、下载并发和重试参数均由 `config.yaml` 配置。
+
+## 启动
+
+```bash
+cd /root/pjsk-mysekai-viewer
+uv run python app.py
+```
+
+## 请求与返回
+
+请求：
+
+```http
+POST /render-gif-url
+Content-Type: application/json
+
+{"region":"cn","target_user_id":"1234567890123456789","site":"outside"}
+```
+
+`region` 支持 `cn` 和 `jp`。日服请求示例：
+
+```json
+{"region":"jp","target_user_id":"1234567890123456789","site":"2f"}
+```
+
+成功返回：
+
+```json
+{"url":"http://127.0.0.1:8810/gif/<cache_token>"}
+```
+
+`POST /render-gif` 成功时返回 `Content-Type: image/gif` 的文件响应。
+
+常见错误状态：
+
+- `404`：目标用户不存在或其 Home 无法访问。
+- `422`：请求参数格式错误，或目标用户没有请求的 MySekai 楼层。
+- `500`：场景导出或 Rust 渲染失败。
+- `502`：game API 请求失败。
+
+## 项目参考
+
+- [Moesekai](https://github.com/StarMoe-org/Moesekai)：参考其 MySekai 预览器的功能
+- [Haruki-Sekai-API](https://github.com/Team-Haruki/Haruki-Sekai-API)：提供游戏数据代理服务
+- [Haruki-Sekai-Asset-Updater](https://github.com/Team-Haruki/Haruki-Sekai-Asset-Updater)：参考资源下载、重试与缓存设计
+
+## License
+
+本项目代码采用 [MIT License](LICENSE)。参考项目及第三方依赖分别遵循其各自的
+开源协议；游戏官方资源不属于本项目许可证的授权范围。
