@@ -9,6 +9,8 @@ data/**
 native-renderer/target/
 docs/
 tests/
+__pycache__/
+*.py[cod]
 .idea/
 .vscode/
 *.log
