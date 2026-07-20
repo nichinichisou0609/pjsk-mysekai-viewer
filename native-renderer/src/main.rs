@@ -79,6 +79,8 @@ struct Args {
     jpeg_quality: u8,
     #[arg(long)]
     prewarm_outer: bool,
+    #[arg(long)]
+    telemetry_json: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -111,6 +113,8 @@ struct RenderRequest {
     outer_compression_level: i32,
     #[serde(default)]
     prewarm_outer: bool,
+    #[serde(default)]
+    telemetry_json: Option<PathBuf>,
 }
 
 #[derive(Serialize)]
@@ -120,7 +124,17 @@ struct WorkerResponse {
     load_ms: u128,
     total_ms: u128,
     #[serde(skip_serializing_if = "Option::is_none")]
+    telemetry: Option<RunTelemetry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RunTelemetry {
+    frames: usize,
+    scene_load_ns: u64,
+    request_total_ns: u64,
+    encode: gif_encoder::EncodeTelemetry,
 }
 
 struct CachedRenderer {
@@ -185,14 +199,18 @@ fn temporary_path(output: &Path, extension: &str) -> Result<PathBuf> {
     )))
 }
 
-fn render_request(request: &RenderRequest, cache: &mut RendererCache) -> Result<(u128, u128)> {
+fn elapsed_ns(started: Instant) -> u64 {
+    started.elapsed().as_nanos().min(u64::MAX as u128) as u64
+}
+
+fn render_request(request: &RenderRequest, cache: &mut RendererCache) -> Result<RunTelemetry> {
     validate(request)?;
     let started = Instant::now();
     let scene_path = request
         .scene
         .canonicalize()
         .unwrap_or_else(|_| request.scene.clone());
-    let mut load_ms = 0;
+    let mut scene_load_ns = 0;
     let frame_count = if request.mode == "jpeg" {
         4
     } else {
@@ -224,7 +242,7 @@ fn render_request(request: &RenderRequest, cache: &mut RendererCache) -> Result<
                     scene_path: outer_scene.clone(),
                     renderer: raster::Renderer::new(scene),
                 });
-                load_ms += load_started.elapsed().as_millis();
+                scene_load_ns += elapsed_ns(load_started);
             }
             Some(OuterFrameCache::ensure(
                 outer_cache_dir,
@@ -247,7 +265,12 @@ fn render_request(request: &RenderRequest, cache: &mut RendererCache) -> Result<
         if outer_cache.is_none() {
             bail!("prewarm-outer requires an outer scene and cache directory");
         }
-        return Ok((load_ms, started.elapsed().as_millis()));
+        return Ok(RunTelemetry {
+            frames: frame_count,
+            scene_load_ns,
+            request_total_ns: elapsed_ns(started),
+            encode: gif_encoder::EncodeTelemetry::default(),
+        });
     }
     if cache
         .user
@@ -260,7 +283,7 @@ fn render_request(request: &RenderRequest, cache: &mut RendererCache) -> Result<
             scene_path: scene_path.clone(),
             renderer: raster::Renderer::new(scene),
         });
-        load_ms += load_started.elapsed().as_millis();
+        scene_load_ns += elapsed_ns(load_started);
     }
     let renderer = &mut cache
         .user
@@ -271,8 +294,9 @@ fn render_request(request: &RenderRequest, cache: &mut RendererCache) -> Result<
     fs::create_dir_all(parent)?;
     let extension = if request.mode == "jpeg" { "jpg" } else { "gif" };
     let temporary = temporary_path(&request.output, extension)?;
-    let result = if request.mode == "jpeg" {
-        image_encoder::encode(
+    let encode = if request.mode == "jpeg" {
+        let encode_started = Instant::now();
+        let result = image_encoder::encode(
             renderer,
             &temporary,
             request.render_size,
@@ -280,9 +304,24 @@ fn render_request(request: &RenderRequest, cache: &mut RendererCache) -> Result<
             request.tilt_deg,
             request.jpeg_quality,
             outer_cache.as_ref(),
-        )
+        );
+        if let Err(error) = result {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
+        let mut telemetry = gif_encoder::EncodeTelemetry {
+            mode: "jpeg".to_string(),
+            frames: frame_count as u64,
+            total_ns: elapsed_ns(encode_started),
+            ..gif_encoder::EncodeTelemetry::default()
+        };
+        if let Some(cache) = outer_cache.as_ref() {
+            telemetry.outer_cache_format = cache.format().to_string();
+            telemetry.outer_cache_bytes = cache.compressed_bytes();
+        }
+        telemetry
     } else {
-        gif_encoder::encode(
+        match gif_encoder::encode(
             renderer,
             &temporary,
             request.render_size,
@@ -292,14 +331,21 @@ fn render_request(request: &RenderRequest, cache: &mut RendererCache) -> Result<
             request.tilt_deg,
             request.two_frame_pipeline,
             outer_cache.as_ref(),
-        )
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                return Err(error);
+            }
+        }
     };
-    if let Err(error) = result {
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
-    }
     fs::rename(&temporary, &request.output)?;
-    Ok((load_ms, started.elapsed().as_millis()))
+    Ok(RunTelemetry {
+        frames: frame_count,
+        scene_load_ns,
+        request_total_ns: elapsed_ns(started),
+        encode,
+    })
 }
 
 fn run_worker() -> Result<()> {
@@ -311,18 +357,28 @@ fn run_worker() -> Result<()> {
         let parsed = serde_json::from_str::<RenderRequest>(&line);
         let response = match parsed {
             Ok(request) => match render_request(&request, &mut cache) {
-                Ok((load_ms, total_ms)) => WorkerResponse {
-                    id: request.id,
-                    ok: true,
-                    load_ms,
-                    total_ms,
-                    error: None,
-                },
+                Ok(telemetry) => {
+                    if let Some(path) = &request.telemetry_json {
+                        if let Some(parent) = path.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        serde_json::to_writer_pretty(fs::File::create(path)?, &telemetry)?;
+                    }
+                    WorkerResponse {
+                        id: request.id,
+                        ok: true,
+                        load_ms: (telemetry.scene_load_ns / 1_000_000) as u128,
+                        total_ms: (telemetry.request_total_ns / 1_000_000) as u128,
+                        telemetry: Some(telemetry),
+                        error: None,
+                    }
+                }
                 Err(error) => WorkerResponse {
                     id: request.id,
                     ok: false,
                     load_ms: 0,
                     total_ms: 0,
+                    telemetry: None,
                     error: Some(format!("{error:#}")),
                 },
             },
@@ -331,6 +387,7 @@ fn run_worker() -> Result<()> {
                 ok: false,
                 load_ms: 0,
                 total_ms: 0,
+                telemetry: None,
                 error: Some(error.to_string()),
             },
         };
@@ -369,6 +426,7 @@ fn run() -> Result<()> {
         mode: args.mode,
         jpeg_quality: args.jpeg_quality,
         prewarm_outer: args.prewarm_outer,
+        telemetry_json: args.telemetry_json,
     };
     let mut cache = RendererCache::default();
     let frame_count = if request.mode == "jpeg" {
@@ -376,7 +434,15 @@ fn run() -> Result<()> {
     } else {
         (request.duration_ms * request.fps + 500) / 1000
     };
-    let (load_ms, total_ms) = render_request(&request, &mut cache)?;
+    let telemetry = render_request(&request, &mut cache)?;
+    if let Some(path) = &request.telemetry_json {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        serde_json::to_writer_pretty(fs::File::create(path)?, &telemetry)?;
+    }
+    let load_ms = telemetry.scene_load_ns / 1_000_000;
+    let total_ms = telemetry.request_total_ns / 1_000_000;
     eprintln!("native-renderer: frames={frame_count} load_ms={load_ms} total_ms={total_ms}");
     Ok(())
 }

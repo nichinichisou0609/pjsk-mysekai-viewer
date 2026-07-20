@@ -1,4 +1,10 @@
 use rayon::prelude::*;
+use serde::Serialize;
+use std::{
+    env,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
+};
 
 use crate::{
     math::{Mat3, Vec2, Vec3},
@@ -6,6 +12,83 @@ use crate::{
 };
 
 const TILE: usize = 32;
+
+#[derive(Clone, Copy)]
+enum TextureFilter {
+    Trilinear,
+    Bilinear,
+    Nearest,
+}
+
+impl TextureFilter {
+    fn from_env() -> Self {
+        match env::var("PJSK_TEXTURE_FILTER")
+            .unwrap_or_else(|_| "trilinear".to_string())
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "trilinear" => Self::Trilinear,
+            "bilinear" => Self::Bilinear,
+            "nearest" => Self::Nearest,
+            value => panic!("unsupported PJSK_TEXTURE_FILTER: {value}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct RasterTelemetry {
+    pub stencil_ns: u64,
+    pub triangle_prepare_ns: u64,
+    pub binning_ns: u64,
+    pub raster_ns: u64,
+    pub triangles: u64,
+    pub bin_references: u64,
+    pub total_tiles: u64,
+    pub non_empty_tiles: u64,
+    pub base_only_pixels: u64,
+    pub bbox_candidate_pixels: u64,
+    pub scanline_candidate_pixels: u64,
+    pub covered_pixels: u64,
+    pub stencil_pass_pixels: u64,
+    pub depth_pass_pixels: u64,
+    pub texture_samples: u64,
+    pub alpha_pass_pixels: u64,
+    pub depth_write_pixels: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FragmentCounters {
+    bbox_candidate_pixels: u64,
+    scanline_candidate_pixels: u64,
+    covered_pixels: u64,
+    stencil_pass_pixels: u64,
+    depth_pass_pixels: u64,
+    texture_samples: u64,
+    alpha_pass_pixels: u64,
+    depth_write_pixels: u64,
+}
+
+impl FragmentCounters {
+    fn add_to(self, totals: &[AtomicU64; 8]) {
+        let values = [
+            self.bbox_candidate_pixels,
+            self.scanline_candidate_pixels,
+            self.covered_pixels,
+            self.stencil_pass_pixels,
+            self.depth_pass_pixels,
+            self.texture_samples,
+            self.alpha_pass_pixels,
+            self.depth_write_pixels,
+        ];
+        for (total, value) in totals.iter().zip(values) {
+            total.fetch_add(value, Ordering::Relaxed);
+        }
+    }
+}
+
+fn elapsed_ns(started: Instant) -> u64 {
+    started.elapsed().as_nanos().min(u64::MAX as u128) as u64
+}
 
 #[derive(Clone, Copy)]
 struct Camera {
@@ -48,6 +131,50 @@ struct TileResult {
 
 fn edge(a: ScreenVertex, b: ScreenVertex, x: f32, y: f32) -> f32 {
     (x - a.x) * (b.y - a.y) - (y - a.y) * (b.x - a.x)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn coverage_depth_mask4(
+    w0: f32,
+    w1: f32,
+    depth: f32,
+    dw0: f32,
+    dw1: f32,
+    depth_dx: f32,
+    current_depth: &[f32],
+) -> i32 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let lanes = _mm_set_ps(3.0, 2.0, 1.0, 0.0);
+        let w0 = _mm_add_ps(_mm_set1_ps(w0), _mm_mul_ps(_mm_set1_ps(dw0), lanes));
+        let w1 = _mm_add_ps(_mm_set1_ps(w1), _mm_mul_ps(_mm_set1_ps(dw1), lanes));
+        let w2 = _mm_sub_ps(_mm_set1_ps(1.0), _mm_add_ps(w0, w1));
+        let epsilon = _mm_set1_ps(-1e-5);
+        let covered = _mm_and_ps(
+            _mm_and_ps(_mm_cmpge_ps(w0, epsilon), _mm_cmpge_ps(w1, epsilon)),
+            _mm_cmpge_ps(w2, epsilon),
+        );
+        let candidate_depth =
+            _mm_add_ps(_mm_set1_ps(depth), _mm_mul_ps(_mm_set1_ps(depth_dx), lanes));
+        let existing_depth = _mm_loadu_ps(current_depth.as_ptr());
+        _mm_movemask_ps(_mm_and_ps(
+            covered,
+            _mm_cmplt_ps(candidate_depth, existing_depth),
+        ))
+    }
+}
+
+#[inline(always)]
+fn coverage_span(start: f32, step: f32, lower: &mut f32, upper: &mut f32) -> bool {
+    if step > 0.0 {
+        *lower = lower.max((-1e-5 - start) / step);
+    } else if step < 0.0 {
+        *upper = upper.min((-1e-5 - start) / step);
+    } else if start < -1e-5 {
+        return false;
+    }
+    *lower <= *upper
 }
 
 impl Camera {
@@ -175,6 +302,12 @@ pub struct Renderer {
     stencil_mask: Vec<u8>,
     output: Vec<u8>,
     output_depth: Vec<f32>,
+    texture_filter: TextureFilter,
+    fast_shading: bool,
+    simd_coverage: bool,
+    scanline_spans: bool,
+    raster_counters: bool,
+    last_telemetry: RasterTelemetry,
 }
 
 impl Renderer {
@@ -211,6 +344,12 @@ impl Renderer {
             stencil_mask: Vec::new(),
             output: Vec::new(),
             output_depth: Vec::new(),
+            texture_filter: TextureFilter::from_env(),
+            fast_shading: env::var("PJSK_FAST_SHADING").is_ok_and(|value| value == "1"),
+            simd_coverage: env::var("PJSK_RASTER_SIMD").is_ok_and(|value| value == "1"),
+            scanline_spans: env::var("PJSK_SCANLINE_SPANS").is_ok_and(|value| value == "1"),
+            raster_counters: env::var("PJSK_RASTER_COUNTERS").is_ok_and(|value| value == "1"),
+            last_telemetry: RasterTelemetry::default(),
         }
     }
 
@@ -427,11 +566,16 @@ impl Renderer {
             self.scene.extent,
             size,
         );
+        let stencil_started = Instant::now();
         self.prepare_stencil_mask(&camera);
+        let stencil_ns = elapsed_ns(stencil_started);
+        let triangle_started = Instant::now();
         self.prepare_triangles(&camera);
+        let triangle_prepare_ns = elapsed_ns(triangle_started);
         let tiles_x = size.div_ceil(TILE);
         let tiles_y = size.div_ceil(TILE);
         let bin_count = tiles_x * tiles_y;
+        let binning_started = Instant::now();
         if self.bins.len() != bin_count {
             self.bins.resize_with(bin_count, Vec::new);
         }
@@ -445,6 +589,23 @@ impl Renderer {
                 }
             }
         }
+        let binning_ns = elapsed_ns(binning_started);
+        let non_empty_tiles = self.bins.iter().filter(|bin| !bin.is_empty()).count();
+        let bin_references = self.bins.iter().map(Vec::len).sum::<usize>();
+        let base_only_pixels = if base.is_some() {
+            self.bins
+                .iter()
+                .enumerate()
+                .filter(|(_, bin)| bin.is_empty())
+                .map(|(index, _)| {
+                    let tile_x = index % tiles_x;
+                    let tile_y = index / tiles_x;
+                    TILE.min(size - tile_x * TILE) * TILE.min(size - tile_y * TILE)
+                })
+                .sum::<usize>()
+        } else {
+            0
+        };
         let materials: Vec<_> = self
             .scene
             .objects
@@ -458,11 +619,18 @@ impl Renderer {
         let triangles = &self.triangles;
         let bins = &self.bins;
         let textures = &self.scene.textures;
+        let texture_filter = self.texture_filter;
+        let fast_shading = self.fast_shading;
+        let simd_coverage = self.simd_coverage;
+        let scanline_spans = self.scanline_spans;
+        let raster_counters = self.raster_counters;
+        let fragment_totals: [AtomicU64; 8] = std::array::from_fn(|_| AtomicU64::new(0));
         let stencil_mask = &self.stencil_mask;
         let background_top = self.scene.background_top;
         let background_bottom = self.scene.background_bottom;
         let base_color = base.map(|value| value.0);
         let base_depth = base.map(|value| value.1);
+        let raster_started = Instant::now();
         self.output
             .par_chunks_mut(chunk_len)
             .zip(self.output_depth.par_chunks_mut(depth_chunk_len))
@@ -473,7 +641,7 @@ impl Renderer {
                     let height = output_chunk.len() / (size * 4);
                     for tile_x in 0..tiles_x {
                         let index = tile_y * tiles_x + tile_x;
-                        let (width, tile_height) = raster_tile_into(
+                        let (width, tile_height, counters) = raster_tile_into(
                             index,
                             tiles_x,
                             size,
@@ -481,6 +649,11 @@ impl Renderer {
                             &bins[index],
                             &materials,
                             textures,
+                            texture_filter,
+                            fast_shading,
+                            simd_coverage,
+                            scanline_spans,
+                            raster_counters,
                             background_top,
                             background_bottom,
                             stencil_mask,
@@ -489,6 +662,9 @@ impl Renderer {
                             color,
                             depth,
                         );
+                        if raster_counters {
+                            counters.add_to(&fragment_totals);
+                        }
                         for y in 0..tile_height.min(height) {
                             for x in 0..width {
                                 let source = color[y * width + x];
@@ -507,11 +683,35 @@ impl Renderer {
                     }
                 },
             );
+        let fragment_counts = fragment_totals.map(|value| value.into_inner());
+        self.last_telemetry = RasterTelemetry {
+            stencil_ns,
+            triangle_prepare_ns,
+            binning_ns,
+            raster_ns: elapsed_ns(raster_started),
+            triangles: self.triangles.len() as u64,
+            bin_references: bin_references as u64,
+            total_tiles: bin_count as u64,
+            non_empty_tiles: non_empty_tiles as u64,
+            base_only_pixels: base_only_pixels as u64,
+            bbox_candidate_pixels: fragment_counts[0],
+            scanline_candidate_pixels: fragment_counts[1],
+            covered_pixels: fragment_counts[2],
+            stencil_pass_pixels: fragment_counts[3],
+            depth_pass_pixels: fragment_counts[4],
+            texture_samples: fragment_counts[5],
+            alpha_pass_pixels: fragment_counts[6],
+            depth_write_pixels: fragment_counts[7],
+        };
         &self.output
     }
 
     pub fn depth(&self) -> &[f32] {
         &self.output_depth
+    }
+
+    pub fn last_telemetry(&self) -> RasterTelemetry {
+        self.last_telemetry
     }
 }
 
@@ -538,7 +738,19 @@ fn visibility_group_bit(group: &str) -> u8 {
     }
 }
 
+#[cfg(test)]
 fn sample(texture: &Texture, uv: Vec2, lod: f32, repeat: Vec2, wrap: bool) -> [f32; 4] {
+    sample_filtered(texture, uv, lod, repeat, wrap, TextureFilter::Trilinear)
+}
+
+fn sample_filtered(
+    texture: &Texture,
+    uv: Vec2,
+    lod: f32,
+    repeat: Vec2,
+    wrap: bool,
+    filter: TextureFilter,
+) -> [f32; 4] {
     let mut u = uv.x * repeat.x;
     let mut v = uv.y * repeat.y;
     if wrap {
@@ -549,11 +761,19 @@ fn sample(texture: &Texture, uv: Vec2, lod: f32, repeat: Vec2, wrap: bool) -> [f
         v = v.clamp(0.0, 1.0);
     }
     let lod = lod.clamp(0.0, (texture.levels.len() - 1) as f32);
+    if matches!(filter, TextureFilter::Bilinear | TextureFilter::Nearest) {
+        let level = &texture.levels[lod.round() as usize];
+        return if matches!(filter, TextureFilter::Nearest) {
+            sample_nearest_level(level, u, v)
+        } else {
+            sample_level(level, u, v)
+        };
+    }
     let level0 = lod as usize;
     let level1 = (level0 + 1).min(texture.levels.len() - 1);
     let level_mix = lod - level0 as f32;
     let first = sample_level(&texture.levels[level0], u, v);
-    if level0 == level1 {
+    if level0 == level1 || level_mix == 0.0 {
         return first;
     }
     let second = sample_level(&texture.levels[level1], u, v);
@@ -562,6 +782,25 @@ fn sample(texture: &Texture, uv: Vec2, lod: f32, repeat: Vec2, wrap: bool) -> [f
         result[index] = first[index] * (1.0 - level_mix) + second[index] * level_mix;
     }
     result
+}
+
+fn load_texel(level: &MipLevel, x: usize, y: usize) -> [f32; 4] {
+    let index = y * level.width + x;
+    let packed =
+        unsafe { std::ptr::read_unaligned(level.data.as_ptr().add(index * 4).cast::<u32>()) };
+    let packed = u32::from_le(packed);
+    [
+        (packed & 0xff) as f32 / 255.0,
+        ((packed >> 8) & 0xff) as f32 / 255.0,
+        ((packed >> 16) & 0xff) as f32 / 255.0,
+        (packed >> 24) as f32 / 255.0,
+    ]
+}
+
+fn sample_nearest_level(level: &MipLevel, u: f32, v: f32) -> [f32; 4] {
+    let x = (u * level.width.saturating_sub(1) as f32 + 0.5) as usize;
+    let y = ((1.0 - v) * level.height.saturating_sub(1) as f32 + 0.5) as usize;
+    load_texel(level, x, y)
 }
 
 fn sample_level(level: &MipLevel, u: f32, v: f32) -> [f32; 4] {
@@ -573,25 +812,10 @@ fn sample_level(level: &MipLevel, u: f32, v: f32) -> [f32; 4] {
     let y1 = (y0 + 1).min(level.height - 1);
     let fx = x - x0 as f32;
     let fy = y - y0 as f32;
-    let pixel = |px: usize, py: usize| -> [f32; 4] {
-        let index = py * level.width + px;
-        // RGBA texels are naturally four bytes wide. One unaligned load is
-        // substantially cheaper in this hot loop than four independent byte
-        // loads, and preserves the exact source values.
-        let packed =
-            unsafe { std::ptr::read_unaligned(level.data.as_ptr().add(index * 4).cast::<u32>()) };
-        let packed = u32::from_le(packed);
-        [
-            (packed & 0xff) as f32 / 255.0,
-            ((packed >> 8) & 0xff) as f32 / 255.0,
-            ((packed >> 16) & 0xff) as f32 / 255.0,
-            (packed >> 24) as f32 / 255.0,
-        ]
-    };
-    let a = pixel(x0, y0);
-    let b = pixel(x1, y0);
-    let c = pixel(x0, y1);
-    let d = pixel(x1, y1);
+    let a = load_texel(level, x0, y0);
+    let b = load_texel(level, x1, y0);
+    let c = load_texel(level, x0, y1);
+    let d = load_texel(level, x1, y1);
     let mut result = [0.0; 4];
     for index in 0..4 {
         result[index] = (a[index] * (1.0 - fx) + b[index] * fx) * (1.0 - fy)
@@ -608,6 +832,7 @@ fn view_opacity(material: &Material, facing: f32) -> f32 {
     minimum + (maximum - minimum) * fresnel
 }
 
+#[allow(clippy::too_many_arguments)]
 fn raster_tile_into(
     index: usize,
     tiles_x: usize,
@@ -616,6 +841,11 @@ fn raster_tile_into(
     bin: &[usize],
     materials: &[&Material],
     textures: &[Texture],
+    texture_filter: TextureFilter,
+    fast_shading: bool,
+    simd_coverage: bool,
+    scanline_spans: bool,
+    raster_counters: bool,
     background_top: Vec3,
     background_bottom: Vec3,
     stencil_mask: &[u8],
@@ -623,13 +853,14 @@ fn raster_tile_into(
     base_depth: Option<&[f32]>,
     color: &mut Vec<[f32; 4]>,
     depth: &mut Vec<f32>,
-) -> (usize, usize) {
+) -> (usize, usize, FragmentCounters) {
     let tile_x = index % tiles_x;
     let tile_y = index / tiles_x;
     let start_x = tile_x * TILE;
     let start_y = tile_y * TILE;
     let width = TILE.min(size - start_x);
     let height = TILE.min(size - start_y);
+    let mut counters = FragmentCounters::default();
     color.resize(width * height, [0.0, 0.0, 0.0, 1.0]);
     if let (Some(base_color), Some(base_depth)) = (base_color, base_depth) {
         for y in 0..height {
@@ -760,53 +991,91 @@ fn raster_tile_into(
         let v0_color = triangle.v[0].color;
         let v1_color = triangle.v[1].color;
         let v2_color = triangle.v[2].color;
-        let mut row_color =
-            v2_color + (v0_color - v2_color) * row_w0 + (v1_color - v2_color) * row_w1;
-        let color_dx = (v0_color - v2_color) * dw0_dx + (v1_color - v2_color) * dw1_dx;
-        let color_dy = (v0_color - v2_color) * dw0_dy + (v1_color - v2_color) * dw1_dy;
-        let mut row_light = interpolate(
-            triangle.v[0].light_factor,
-            triangle.v[1].light_factor,
-            triangle.v[2].light_factor,
-            row_w0,
-            row_w1,
-        );
-        let light_dx = delta(
-            triangle.v[0].light_factor,
-            triangle.v[1].light_factor,
-            triangle.v[2].light_factor,
-            dw0_dx,
-            dw1_dx,
-        );
-        let light_dy = delta(
-            triangle.v[0].light_factor,
-            triangle.v[1].light_factor,
-            triangle.v[2].light_factor,
-            dw0_dy,
-            dw1_dy,
-        );
-        let mut row_facing = interpolate(
-            triangle.v[0].view_facing,
-            triangle.v[1].view_facing,
-            triangle.v[2].view_facing,
-            row_w0,
-            row_w1,
-        );
-        let facing_dx = delta(
-            triangle.v[0].view_facing,
-            triangle.v[1].view_facing,
-            triangle.v[2].view_facing,
-            dw0_dx,
-            dw1_dx,
-        );
-        let facing_dy = delta(
-            triangle.v[0].view_facing,
-            triangle.v[1].view_facing,
-            triangle.v[2].view_facing,
-            dw0_dy,
-            dw1_dy,
-        );
+        let mut row_color = if fast_shading {
+            v0_color
+        } else {
+            v2_color + (v0_color - v2_color) * row_w0 + (v1_color - v2_color) * row_w1
+        };
+        let color_dx = if fast_shading {
+            Vec3::default()
+        } else {
+            (v0_color - v2_color) * dw0_dx + (v1_color - v2_color) * dw1_dx
+        };
+        let color_dy = if fast_shading {
+            Vec3::default()
+        } else {
+            (v0_color - v2_color) * dw0_dy + (v1_color - v2_color) * dw1_dy
+        };
+        let mut row_light = if fast_shading {
+            1.0
+        } else {
+            interpolate(
+                triangle.v[0].light_factor,
+                triangle.v[1].light_factor,
+                triangle.v[2].light_factor,
+                row_w0,
+                row_w1,
+            )
+        };
+        let light_dx = if fast_shading {
+            0.0
+        } else {
+            delta(
+                triangle.v[0].light_factor,
+                triangle.v[1].light_factor,
+                triangle.v[2].light_factor,
+                dw0_dx,
+                dw1_dx,
+            )
+        };
+        let light_dy = if fast_shading {
+            0.0
+        } else {
+            delta(
+                triangle.v[0].light_factor,
+                triangle.v[1].light_factor,
+                triangle.v[2].light_factor,
+                dw0_dy,
+                dw1_dy,
+            )
+        };
+        let mut row_facing = if fast_shading {
+            1.0
+        } else {
+            interpolate(
+                triangle.v[0].view_facing,
+                triangle.v[1].view_facing,
+                triangle.v[2].view_facing,
+                row_w0,
+                row_w1,
+            )
+        };
+        let facing_dx = if fast_shading {
+            0.0
+        } else {
+            delta(
+                triangle.v[0].view_facing,
+                triangle.v[1].view_facing,
+                triangle.v[2].view_facing,
+                dw0_dx,
+                dw1_dx,
+            )
+        };
+        let facing_dy = if fast_shading {
+            0.0
+        } else {
+            delta(
+                triangle.v[0].view_facing,
+                triangle.v[1].view_facing,
+                triangle.v[2].view_facing,
+                dw0_dy,
+                dw1_dy,
+            )
+        };
         for y in min_y..=max_y {
+            if raster_counters {
+                counters.bbox_candidate_pixels += (max_x - min_x + 1) as u64;
+            }
             let mut w0 = row_w0;
             let mut w1 = row_w1;
             let mut pixel_depth = row_depth;
@@ -814,26 +1083,98 @@ fn raster_tile_into(
             let mut vertex_color = row_color;
             let mut light_factor = row_light;
             let mut facing = row_facing;
-            for x in min_x..=max_x {
+            let mut x = min_x;
+            let mut row_max_x = max_x;
+            if scanline_spans && max_x - min_x >= 7 {
+                let mut lower = 0.0;
+                let mut upper = (max_x - min_x) as f32;
+                let w2 = 1.0 - w0 - w1;
+                let dw2_dx = -dw0_dx - dw1_dx;
+                if coverage_span(w0, dw0_dx, &mut lower, &mut upper)
+                    && coverage_span(w1, dw1_dx, &mut lower, &mut upper)
+                    && coverage_span(w2, dw2_dx, &mut lower, &mut upper)
+                {
+                    let lower = lower.max(0.0);
+                    let lower_floor = lower as usize;
+                    let skip = lower_floor + usize::from(lower > lower_floor as f32);
+                    row_max_x = min_x + upper.max(0.0) as usize;
+                    x += skip;
+                    w0 += dw0_dx * skip as f32;
+                    w1 += dw1_dx * skip as f32;
+                    pixel_depth += depth_dx * skip as f32;
+                    uv = uv + Vec2::new(uv_dx.x * skip as f32, uv_dx.y * skip as f32);
+                    if !fast_shading {
+                        vertex_color += color_dx * skip as f32;
+                        light_factor += light_dx * skip as f32;
+                        facing += facing_dx * skip as f32;
+                    }
+                } else {
+                    x = max_x + 1;
+                }
+            }
+            if raster_counters && x <= row_max_x {
+                counters.scanline_candidate_pixels += (row_max_x - x + 1) as u64;
+            }
+            while x <= row_max_x {
+                #[cfg(target_arch = "x86_64")]
+                if simd_coverage && !raster_counters && x + 3 <= row_max_x {
+                    let local = (y - start_y) * width + x - start_x;
+                    if coverage_depth_mask4(
+                        w0,
+                        w1,
+                        pixel_depth,
+                        dw0_dx,
+                        dw1_dx,
+                        depth_dx,
+                        &depth[local..local + 4],
+                    ) == 0
+                    {
+                        w0 += dw0_dx * 4.0;
+                        w1 += dw1_dx * 4.0;
+                        pixel_depth += depth_dx * 4.0;
+                        uv = uv + Vec2::new(uv_dx.x * 4.0, uv_dx.y * 4.0);
+                        if !fast_shading {
+                            vertex_color += color_dx * 4.0;
+                            light_factor += light_dx * 4.0;
+                            facing += facing_dx * 4.0;
+                        }
+                        x += 4;
+                        continue;
+                    }
+                }
                 let w2 = 1.0 - w0 - w1;
                 if w0 >= -1e-5 && w1 >= -1e-5 && w2 >= -1e-5 {
+                    if raster_counters {
+                        counters.covered_pixels += 1;
+                    }
                     let stencil_hidden = triangle.wall_cutout_bit != 0
                         && stencil_mask[y * size + x] & triangle.wall_cutout_bit != 0;
                     let local = (y - start_y) * width + x - start_x;
+                    if !stencil_hidden && raster_counters {
+                        counters.stencil_pass_pixels += 1;
+                    }
                     if !stencil_hidden && pixel_depth < depth[local] {
-                        let mut texel = sample(
+                        if raster_counters {
+                            counters.depth_pass_pixels += 1;
+                            counters.texture_samples += 1;
+                        }
+                        let mut texel = sample_filtered(
                             &textures[material.texture],
                             uv,
                             triangle.lod,
                             material.repeat,
                             material.wrap,
+                            texture_filter,
                         );
                         texel[3] *= material.opacity;
-                        if material.fresnel_opacity.is_some() {
+                        if !fast_shading && material.fresnel_opacity.is_some() {
                             texel[3] *= view_opacity(material, facing);
                         }
                         if texel[3] >= material.alpha_cutoff {
-                            let intensity = if material.unlit {
+                            if raster_counters {
+                                counters.alpha_pass_pixels += 1;
+                            }
+                            let intensity = if fast_shading || material.unlit {
                                 1.0
                             } else {
                                 (0.92 + 0.12 * light_factor.max(0.0)).min(1.0)
@@ -862,6 +1203,9 @@ fn raster_tile_into(
                             }
                             if material.depth_write {
                                 depth[local] = pixel_depth;
+                                if raster_counters {
+                                    counters.depth_write_pixels += 1;
+                                }
                             }
                         }
                     }
@@ -870,21 +1214,26 @@ fn raster_tile_into(
                 w1 += dw1_dx;
                 pixel_depth += depth_dx;
                 uv = uv + uv_dx;
-                vertex_color = vertex_color + color_dx;
-                light_factor += light_dx;
-                facing += facing_dx;
+                if !fast_shading {
+                    vertex_color += color_dx;
+                    light_factor += light_dx;
+                    facing += facing_dx;
+                }
+                x += 1;
             }
             row_w0 += dw0_dy;
             row_w1 += dw1_dy;
             row_depth += depth_dy;
             row_uv = row_uv + uv_dy;
-            row_color = row_color + color_dy;
-            row_light += light_dy;
-            row_facing += facing_dy;
+            if !fast_shading {
+                row_color += color_dy;
+                row_light += light_dy;
+                row_facing += facing_dy;
+            }
         }
     }
     let _ = index;
-    (width, height)
+    (width, height, counters)
 }
 
 #[cfg(test)]
@@ -897,11 +1246,9 @@ fn render_tile(
     materials: &[&Material],
     textures: &[Texture],
 ) -> TileResult {
-    let tile_x = index % tiles_x;
-    let width = TILE.min(size - tile_x * TILE);
     let mut color = Vec::new();
     let mut depth = Vec::new();
-    raster_tile_into(
+    let (width, _, _) = raster_tile_into(
         index,
         tiles_x,
         size,
@@ -909,6 +1256,11 @@ fn render_tile(
         bin,
         materials,
         textures,
+        TextureFilter::Trilinear,
+        false,
+        false,
+        false,
+        false,
         Vec3::default(),
         Vec3::default(),
         &vec![0; size * size],
@@ -1051,6 +1403,35 @@ mod tests {
     }
 
     #[test]
+    fn integer_lod_uses_the_selected_mip_exactly() {
+        let texture = Texture {
+            levels: vec![
+                crate::scene::MipLevel {
+                    width: 1,
+                    height: 1,
+                    data: vec![255, 0, 0, 255],
+                },
+                crate::scene::MipLevel {
+                    width: 1,
+                    height: 1,
+                    data: vec![0, 255, 0, 255],
+                },
+            ],
+        };
+
+        assert_eq!(
+            sample(
+                &texture,
+                Vec2::new(0.5, 0.5),
+                0.0,
+                Vec2::new(1.0, 1.0),
+                false,
+            ),
+            [1.0, 0.0, 0.0, 1.0],
+        );
+    }
+
+    #[test]
     fn repeated_texture_sampling_wraps_uvs() {
         let texture = Texture {
             levels: vec![crate::scene::MipLevel {
@@ -1110,6 +1491,11 @@ mod tests {
             &[0],
             &materials,
             &textures,
+            TextureFilter::Trilinear,
+            false,
+            false,
+            false,
+            false,
             Vec3::default(),
             Vec3::default(),
             &vec![0; size * size],
@@ -1128,6 +1514,11 @@ mod tests {
             &[0],
             &materials,
             &textures,
+            TextureFilter::Trilinear,
+            false,
+            false,
+            false,
+            false,
             Vec3::default(),
             Vec3::default(),
             &vec![0; size * size],
@@ -1158,6 +1549,11 @@ mod tests {
             &[0],
             &materials,
             &textures,
+            TextureFilter::Trilinear,
+            false,
+            false,
+            false,
+            false,
             Vec3::default(),
             Vec3::default(),
             &stencil,

@@ -109,7 +109,7 @@ def recorder_command(
         "--tilt-deg",
         str(spec.tilt_deg),
         "--two-frame-pipeline",
-        str(int(spec.two_frame_pipeline)),
+        str(spec.two_frame_pipeline).lower(),
     ]
     if outer_scene is not None and outer_cache_dir is not None:
         command.extend((

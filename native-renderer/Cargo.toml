@@ -10,6 +10,8 @@ clap = { version = "4.5.54", features = ["derive"] }
 fast_image_resize = { version = "6.0.0", features = ["only_u8x4"] }
 gif = { version = "0.14.2", default-features = false, features = ["std"] }
 image = { version = "0.25.9", default-features = false, features = ["jpeg", "png"] }
+lz4_flex = "0.11.5"
+memmap2 = "0.9.9"
 quantette = { version = "0.6.0", default-features = false, features = ["kmeans", "std", "threads"] }
 rayon = "1.11.0"
 serde = { version = "1.0.228", features = ["derive"] }
@@ -20,3 +22,8 @@ zstd = "0.13.3"
 codegen-units = 1
 lto = "thin"
 panic = "abort"
+
+[profile.perf]
+inherits = "release"
+debug = 2
+strip = "none"
