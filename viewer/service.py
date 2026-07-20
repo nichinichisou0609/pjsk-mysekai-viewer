@@ -26,6 +26,7 @@ from viewer.gif import (
     render_gif as render_native_gif,
     valid_gif,
 )
+from viewer.image import ImageRenderError, render_image as render_native_image, valid_jpeg
 from viewer.home_layout import (
     HOME_RENDERER_VERSION,
     HOME_SITE_IDS,
@@ -317,6 +318,25 @@ class HomeRenderService:
             / (
                 f"n{NATIVE_RENDERER_VERSION}-{spec.render_size}-"
                 f"{spec.frame_count}-{spec.tilt_deg:g}"
+            )
+        )
+
+    def _outer_static_frame_cache_dir(
+        self,
+        *,
+        region: str,
+        asset_version: str,
+        site_level: int,
+    ) -> Path:
+        return (
+            self.settings.data_root
+            / "outer_frames"
+            / region
+            / self._safe(asset_version)
+            / f"rank{int(site_level)}"
+            / (
+                f"n{NATIVE_RENDERER_VERSION}-static-"
+                f"{self.settings.static_render_size}-4-50"
             )
         )
 
@@ -617,6 +637,134 @@ class HomeRenderService:
                     self._atomic_error, error_path, self._sanitize_error(exc)
                 )
                 if isinstance(exc, (RenderError, GifRenderError)):
+                    raise RenderError(self._sanitize_error(exc)) from exc
+                raise RenderError(self._sanitize_error(exc)) from exc
+            finally:
+                self._worker_queue.put_nowait(worker)
+
+    async def render_image(
+        self,
+        client: Any,
+        *,
+        region: str,
+        target_user_id: str,
+        site: str = "outside",
+    ) -> Path:
+        try:
+            resolver = self.version_resolvers[region]
+            masterdata_store = self.masterdata_stores[region]
+        except KeyError as exc:
+            raise RenderError(f"unsupported region: {region}") from exc
+        versions = resolver.load()
+        target_home, masterdata = await asyncio.gather(
+            self.game_api.fetch_target_home(
+                client, region=region, target_user_id=target_user_id
+            ),
+            masterdata_store.get(client, versions.data_version),
+        )
+        site_key = str(site or "outside").strip().lower()
+        if site_key not in HOME_SITE_IDS:
+            raise SiteUnavailable(f"unsupported MySekai site: {site}")
+        try:
+            layout = normalize_home_layout(
+                target_home,
+                masterdata,
+                {},
+                app_version=versions.app_version,
+                data_version=versions.data_version,
+                asset_version=versions.asset_version,
+                site_id=HOME_SITE_IDS[site_key],
+            )
+        except ValueError as exc:
+            raise SiteUnavailable(
+                f"target user has no MySekai site for {site_key}"
+            ) from exc
+        if self.settings.static_output_size != self.settings.static_render_size * 2:
+            raise RenderError("static image output size is not twice the render size")
+        key = (
+            f"site{layout.site_id}-{self._safe(versions.asset_version)}-{layout.layout_hash}-"
+            f"r{HOME_RENDERER_VERSION}-g{NATIVE_RENDERER_VERSION}-"
+            f"{self.settings.static_render_size}-{self.settings.static_output_size}-"
+            f"q{self.settings.static_jpeg_quality}-t50"
+        )
+        render_dir = self.settings.data_root / "images" / region / target_user_id / key
+        output = render_dir / "home.jpg"
+        if valid_jpeg(output):
+            return output
+        error_path = render_dir.parent / f"{render_dir.name}.error.json"
+        if cached_error := self._cached_error(error_path):
+            raise RenderError(cached_error)
+        lock = self._lock(self._render_locks, render_dir)
+        async with lock:
+            if valid_jpeg(output):
+                return output
+            temporary = render_dir.parent / f".{render_dir.name}.tmp-{uuid.uuid4().hex}"
+            shutil.rmtree(temporary, ignore_errors=True)
+            temporary.mkdir(parents=True)
+            worker = await self._worker_queue.get()
+            try:
+                outer_scene: Path | None = None
+                outer_cache_dir: Path | None = None
+                if layout.site_id == 1:
+                    outer_manifest = await self._ensure_outer_scene(
+                        client,
+                        layout=layout,
+                        region=region,
+                        versions=versions,
+                    )
+                    outer_scene = outer_manifest.with_name("native_scene.json")
+                    outer_cache_dir = self._outer_static_frame_cache_dir(
+                        region=region,
+                        asset_version=versions.asset_version,
+                        site_level=layout.site_level,
+                    )
+                scene = await self._ensure_scene(
+                    client,
+                    layout=layout,
+                    region=region,
+                    app_version=versions.app_version,
+                    app_hash=versions.app_hash,
+                    asset_version=versions.asset_version,
+                    asset_hash=versions.asset_hash,
+                )
+                async with self._render_slots:
+                    await render_native_image(
+                        scene,
+                        temporary / "home.jpg",
+                        render_size=self.settings.static_render_size,
+                        output_size=self.settings.static_output_size,
+                        tilt_deg=50.0,
+                        jpeg_quality=self.settings.static_jpeg_quality,
+                        timeout_seconds=self.settings.renderer_timeout_seconds,
+                        renderer_binary=self.settings.native_renderer_binary,
+                        worker=worker,
+                        outer_scene=outer_scene,
+                        outer_cache_dir=outer_cache_dir,
+                        outer_compression_level=(
+                            self.settings.outer_frame_cache_compression_level
+                        ),
+                    )
+                if not valid_jpeg(temporary / "home.jpg"):
+                    raise RenderError("native renderer produced an invalid JPEG")
+                logger.info(
+                    "JPEG render complete: target=%s size_bytes=%d resolution=%dx%d",
+                    target_user_id,
+                    (temporary / "home.jpg").stat().st_size,
+                    self.settings.static_output_size,
+                    self.settings.static_output_size,
+                )
+                render_dir.parent.mkdir(parents=True, exist_ok=True)
+                if render_dir.is_dir():
+                    shutil.rmtree(render_dir)
+                os.replace(temporary, render_dir)
+                error_path.unlink(missing_ok=True)
+                return output
+            except Exception as exc:
+                shutil.rmtree(temporary, ignore_errors=True)
+                await asyncio.to_thread(
+                    self._atomic_error, error_path, self._sanitize_error(exc)
+                )
+                if isinstance(exc, (RenderError, ImageRenderError)):
                     raise RenderError(self._sanitize_error(exc)) from exc
                 raise RenderError(self._sanitize_error(exc)) from exc
             finally:

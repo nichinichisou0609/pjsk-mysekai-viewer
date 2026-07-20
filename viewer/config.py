@@ -63,6 +63,9 @@ class Settings:
     renderer_two_frame_pipeline: bool = True
     indoor_render_size: int = 960
     indoor_output_size: int = 720
+    static_render_size: int = 1920
+    static_output_size: int = 3840
+    static_jpeg_quality: int = 90
     outer_prerender: bool = True
     outer_prerender_regions: tuple[str, ...] = ("cn", "jp")
     outer_frame_cache_compression_level: int = 3
@@ -192,6 +195,14 @@ def load_settings(path: Path | None = None) -> Settings:
         )),
     )
     regions["cn"] = cn_region
+    static_render_size = max(256, min(1920, int(_nested(
+        raw, "renderer", "static_render_size", default=1920,
+    ))))
+    static_output_size = max(512, min(3840, int(_nested(
+        raw, "renderer", "static_output_size", default=3840,
+    ))))
+    if static_output_size != static_render_size * 2:
+        raise ValueError("renderer.static_output_size must equal static_render_size * 2")
     return Settings(
         host=os.getenv("PJSK_VIEWER_HOST", _nested(raw, "server", "host", default="127.0.0.1")),
         port=int(os.getenv("PJSK_VIEWER_PORT", _nested(raw, "server", "port", default=8810))),
@@ -250,6 +261,11 @@ def load_settings(path: Path | None = None) -> Settings:
         )))),
         indoor_output_size=max(256, min(1920, int(_nested(
             raw, "renderer", "indoor_output_size", default=720,
+        )))),
+        static_render_size=static_render_size,
+        static_output_size=static_output_size,
+        static_jpeg_quality=max(1, min(100, int(_nested(
+            raw, "renderer", "static_jpeg_quality", default=90,
         )))),
         outer_prerender=str(_nested(
             raw, "renderer", "outer_prerender", default=True,

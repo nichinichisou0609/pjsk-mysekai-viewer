@@ -52,7 +52,7 @@ def valid_gif(path: Path) -> bool:
         return False
 
 
-NATIVE_RENDERER_VERSION = 9
+NATIVE_RENDERER_VERSION = 10
 DEFAULT_NATIVE_RENDERER = (
     PROJECT_ROOT / "native-renderer" / "target" / "release" / "pjsk-mysekai-raster"
 )
@@ -186,6 +186,72 @@ class NativeRendererWorker:
                 "duration_ms": spec.orbit_duration_ms,
                 "tilt_deg": spec.tilt_deg,
                 "two_frame_pipeline": spec.two_frame_pipeline,
+                "outer_scene": str(outer_scene) if outer_scene else None,
+                "outer_cache_dir": str(outer_cache_dir) if outer_cache_dir else None,
+                "outer_compression_level": outer_compression_level,
+            }
+            process.stdin.write(
+                json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n"
+            )
+            await process.stdin.drain()
+            try:
+                async with asyncio.timeout(timeout_seconds):
+                    line = await process.stdout.readline()
+            except TimeoutError:
+                process.kill()
+                await process.wait()
+                self._process = None
+                raise GifRenderError("native renderer worker timed out")
+            if not line:
+                stderr = b""
+                if process.stderr is not None:
+                    stderr = await process.stderr.read()
+                self._process = None
+                raise GifRenderError(
+                    stderr.decode("utf-8", errors="replace")[:1000]
+                    or "native renderer worker exited unexpectedly"
+                )
+            try:
+                response = json.loads(line)
+            except (TypeError, ValueError, json.JSONDecodeError) as exc:
+                raise GifRenderError("native renderer worker returned invalid JSON") from exc
+            if response.get("id") != request_id:
+                raise GifRenderError("native renderer worker response id mismatch")
+            if not response.get("ok"):
+                raise GifRenderError(str(response.get("error") or "native renderer failed"))
+
+    async def render_image(
+        self,
+        scene: Path,
+        output: Path,
+        *,
+        render_size: int,
+        output_size: int,
+        tilt_deg: float,
+        jpeg_quality: int,
+        timeout_seconds: float,
+        outer_scene: Path | None = None,
+        outer_cache_dir: Path | None = None,
+        outer_compression_level: int = 3,
+    ) -> None:
+        """Render a four-direction JPEG using the persistent native worker."""
+
+        async with self._lock:
+            await self.start()
+            process = self._process
+            if process is None or process.stdin is None or process.stdout is None:
+                raise GifRenderError("native renderer worker is unavailable")
+            self._request_id += 1
+            request_id = self._request_id
+            payload = {
+                "id": request_id,
+                "scene": str(scene),
+                "output": str(output),
+                "mode": "jpeg",
+                "render_size": render_size,
+                "output_size": output_size,
+                "tilt_deg": tilt_deg,
+                "jpeg_quality": jpeg_quality,
                 "outer_scene": str(outer_scene) if outer_scene else None,
                 "outer_cache_dir": str(outer_cache_dir) if outer_cache_dir else None,
                 "outer_compression_level": outer_compression_level,

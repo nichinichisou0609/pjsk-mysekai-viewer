@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 import httpx
+import setproctitle
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -20,6 +21,7 @@ from viewer.service import HomeRenderService, RenderError, SiteUnavailable
 
 
 logger = logging.getLogger("uvicorn.error")
+setproctitle.setproctitle("pjsk-mysekai-view")
 
 
 class GifRenderRequest(BaseModel):
@@ -45,6 +47,7 @@ async def lifespan(app: FastAPI):
         versions = app.state.renderer.version_resolver.load()
         await app.state.renderer.masterdata.get(app.state.http, versions.data_version)
         app.state.gif_paths = {}
+        app.state.image_paths = {}
         logger.info(
             "startup ready: workers=%d, max_jobs=%d, asset_bundles=on-demand, "
             "asset_download_concurrency=%d, scene_prerender=%s",
@@ -84,12 +87,31 @@ async def health(request: Request) -> dict[str, str | int]:
         "max_jobs": settings.renderer_max_jobs,
         "two_frame_pipeline": int(settings.renderer_two_frame_pipeline),
         "outer_prerender": int(settings.outer_prerender),
+        "static_render_size": settings.static_render_size,
+        "static_output_size": settings.static_output_size,
     }
 
 
 async def _render_gif_path(body: GifRenderRequest, request: Request) -> Path:
     try:
         return await request.app.state.renderer.render_gif(
+            request.app.state.http,
+            region=body.region,
+            target_user_id=body.target_user_id,
+            site=body.site,
+        )
+    except GameApiError as exc:
+        status = 404 if exc.status_code == 404 else 502
+        raise HTTPException(status, str(exc)) from exc
+    except SiteUnavailable as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except RenderError as exc:
+        raise HTTPException(500, str(exc)) from exc
+
+
+async def _render_image_path(body: GifRenderRequest, request: Request) -> Path:
+    try:
+        return await request.app.state.renderer.render_image(
             request.app.state.http,
             region=body.region,
             target_user_id=body.target_user_id,
@@ -139,6 +161,50 @@ async def get_rendered_gif(cache_token: str, request: Request):
         path,
         media_type="image/gif",
         filename="mysekai-home.gif",
+        content_disposition_type="inline",
+        headers={"Cache-Control": "private, max-age=86400"},
+    )
+
+
+@app.post("/render-image", response_class=FileResponse)
+async def render_home_image(body: GifRenderRequest, request: Request):
+    path = await _render_image_path(body, request)
+    return FileResponse(
+        path,
+        media_type="image/jpeg",
+        filename=f"mysekai-home-{body.site}-{body.target_user_id}.jpg",
+        headers={"Cache-Control": "private, max-age=86400"},
+    )
+
+
+@app.post("/render-image-url")
+async def render_home_image_url(
+    body: GifRenderRequest, request: Request
+) -> dict[str, str]:
+    path = await _render_image_path(body, request)
+    signature = f"{path.resolve()}:{path.stat().st_mtime_ns}:{path.stat().st_size}"
+    cache_token = hashlib.sha256(signature.encode()).hexdigest()[:32]
+    paths: dict[str, Path] = request.app.state.image_paths
+    paths[cache_token] = path
+    if len(paths) > 1024:
+        paths.pop(next(iter(paths)))
+    base_url = settings.public_base_url or str(request.base_url).rstrip("/")
+    return {"url": f"{base_url}/image/{cache_token}"}
+
+
+@app.get("/image/{cache_token}", response_class=FileResponse)
+async def get_rendered_image(cache_token: str, request: Request):
+    if len(cache_token) != 32 or any(
+        value not in "0123456789abcdef" for value in cache_token
+    ):
+        raise HTTPException(404, "image not found")
+    path: Path | None = request.app.state.image_paths.get(cache_token)
+    if path is None or not path.is_file():
+        raise HTTPException(404, "image not found")
+    return FileResponse(
+        path,
+        media_type="image/jpeg",
+        filename="mysekai-home.jpg",
         content_disposition_type="inline",
         headers={"Cache-Control": "private, max-age=86400"},
     )

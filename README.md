@@ -1,6 +1,6 @@
 # pjsk-mysekai-viewer
 
-根据用户 UID 获取国服或日服 MySekai Home 布局，并生成 360° 俯拍环视 GIF 的 HTTP 服务。
+根据用户 UID 获取国服或日服 MySekai Home 布局，并生成四方向静态 JPEG 或 360° 俯拍环视 GIF 的 HTTP 服务。
 
 ## 处理流程
 
@@ -8,10 +8,9 @@
 game API Home 数据
   -> Python 布局规范化与 Unity AssetBundle 导出
   -> 用户 native_scene.json + 共享 Rank 外圈场景
-  -> Rust 复用外圈 RGBA/深度帧缓存并光栅化用户内容
-  -> 720×720 RGBA
-  -> 自适应调色板量化
-  -> 720×720、25 FPS、6 秒 GIF
+  -> Rust 复用外圈 RGBA/深度缓存并光栅化用户内容
+  -> 四方向 1920×1920 图像
+  -> 3840×3840 JPEG 方阵，或 GIF 编码
 ```
 
 ## 效果展示
@@ -29,11 +28,15 @@ game API Home 数据
 - `POST /render-gif`：直接返回 GIF 文件。
 - `POST /render-gif-url`：返回可下载的 GIF URL。
 - `GET /gif/{cache_token}`：下载已生成的 GIF。
+- `POST /render-image`：直接返回四方向 JPEG 文件。
+- `POST /render-image-url`：返回可下载的 JPEG URL。
+- `GET /image/{cache_token}`：下载已生成的 JPEG。
 - `GET /health`：返回服务状态、Rust 渲染器版本和并发配置。
-- 默认输出 720×720、150 帧、25 FPS、6 秒的完整环视 GIF。
+- 默认静态输出为四张 1920×1920 方向图合成的 3840×3840 JPEG。
+- GIF 输出保持 720×720、150 帧、25 FPS、6 秒的完整环视动画。
 - 请求字段 `site` 可设为 `1f`、`2f`、`3f` 生成对应房间楼层。
 - 支持最多 3 个 Rust worker 并发和可配置的两帧渲染/编码流水线。
-- Rank 1–5 的室外围景按版本共享，并预渲染颜色与深度；家具仍按深度与外圈正确遮挡。
+- Rank 1–5 的室外围景按版本共享，并预渲染颜色与深度。
 - 按 Home 布局缓存场景、纹理 atlas 和渲染结果。
 
 ## 部署
@@ -84,7 +87,23 @@ Content-Type: application/json
 {"url":"http://127.0.0.1:8810/gif/<cache_token>"}
 ```
 
+静态 JPEG 请求：
+
+```http
+POST /render-image-url
+Content-Type: application/json
+
+{"region":"cn","target_user_id":"1234567890123456789","site":"1f"}
+```
+
+成功返回：
+
+```json
+{"url":"http://127.0.0.1:8810/image/<cache_token>"}
+```
+
 `POST /render-gif` 成功时返回 `Content-Type: image/gif` 的文件响应。
+`POST /render-image` 成功时返回 `Content-Type: image/jpeg` 的文件响应。
 
 常见错误状态：
 

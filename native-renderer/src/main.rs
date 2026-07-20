@@ -1,4 +1,5 @@
 mod gif_encoder;
+mod image_encoder;
 mod math;
 mod outer_cache;
 mod raster;
@@ -38,6 +39,12 @@ fn default_two_frame_pipeline() -> bool {
 fn default_outer_compression_level() -> i32 {
     3
 }
+fn default_mode() -> String {
+    "gif".to_string()
+}
+fn default_jpeg_quality() -> u8 {
+    90
+}
 
 #[derive(Parser)]
 #[command(version)]
@@ -66,6 +73,10 @@ struct Args {
     outer_cache_dir: Option<PathBuf>,
     #[arg(long, default_value_t = default_outer_compression_level())]
     outer_compression_level: i32,
+    #[arg(long, default_value = "gif")]
+    mode: String,
+    #[arg(long, default_value_t = default_jpeg_quality())]
+    jpeg_quality: u8,
     #[arg(long)]
     prewarm_outer: bool,
 }
@@ -88,6 +99,10 @@ struct RenderRequest {
     tilt_deg: f32,
     #[serde(default = "default_two_frame_pipeline")]
     two_frame_pipeline: bool,
+    #[serde(default = "default_mode")]
+    mode: String,
+    #[serde(default = "default_jpeg_quality")]
+    jpeg_quality: u8,
     #[serde(default)]
     outer_scene: Option<PathBuf>,
     #[serde(default)]
@@ -120,20 +135,33 @@ struct RendererCache {
 }
 
 fn validate(request: &RenderRequest) -> Result<()> {
-    if !(256..=1080).contains(&request.render_size) {
+    if !(256..=1920).contains(&request.render_size) {
         bail!("render-size is out of range");
     }
-    if !(256..=1920).contains(&request.output_size) {
+    if !(256..=3840).contains(&request.output_size) {
         bail!("output-size is out of range");
-    }
-    if !(15..=60).contains(&request.fps) {
-        bail!("fps is out of range");
-    }
-    if !(2000..=15000).contains(&request.duration_ms) {
-        bail!("duration-ms is out of range");
     }
     if !(10.0..=60.0).contains(&request.tilt_deg) {
         bail!("tilt-deg is out of range");
+    }
+    match request.mode.as_str() {
+        "gif" => {
+            if !(15..=60).contains(&request.fps) {
+                bail!("fps is out of range");
+            }
+            if !(2000..=15000).contains(&request.duration_ms) {
+                bail!("duration-ms is out of range");
+            }
+        }
+        "jpeg" => {
+            if request.render_size * 2 != request.output_size {
+                bail!("jpeg output-size must be twice render-size");
+            }
+            if !(1..=100).contains(&request.jpeg_quality) {
+                bail!("jpeg-quality is out of range");
+            }
+        }
+        _ => bail!("unsupported render mode"),
     }
     if request.outer_scene.is_some() != request.outer_cache_dir.is_some() {
         bail!("outer-scene and outer-cache-dir must be provided together");
@@ -144,11 +172,11 @@ fn validate(request: &RenderRequest) -> Result<()> {
     Ok(())
 }
 
-fn temporary_path(output: &Path) -> Result<PathBuf> {
+fn temporary_path(output: &Path, extension: &str) -> Result<PathBuf> {
     let parent = output.parent().context("output has no parent")?;
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     Ok(parent.join(format!(
-        ".{}.native-{}-{nonce}.gif",
+        ".{}.native-{}-{nonce}.{extension}",
         output
             .file_name()
             .and_then(|value| value.to_str())
@@ -165,7 +193,11 @@ fn render_request(request: &RenderRequest, cache: &mut RendererCache) -> Result<
         .canonicalize()
         .unwrap_or_else(|_| request.scene.clone());
     let mut load_ms = 0;
-    let frame_count = (request.duration_ms * request.fps + 500) / 1000;
+    let frame_count = if request.mode == "jpeg" {
+        4
+    } else {
+        (request.duration_ms * request.fps + 500) / 1000
+    };
     let outer_cache = if let (Some(outer_scene), Some(outer_cache_dir)) =
         (&request.outer_scene, &request.outer_cache_dir)
     {
@@ -237,18 +269,31 @@ fn render_request(request: &RenderRequest, cache: &mut RendererCache) -> Result<
         .renderer;
     let parent = request.output.parent().context("output has no parent")?;
     fs::create_dir_all(parent)?;
-    let temporary = temporary_path(&request.output)?;
-    let result = gif_encoder::encode(
-        renderer,
-        &temporary,
-        request.render_size,
-        request.output_size,
-        request.fps,
-        frame_count,
-        request.tilt_deg,
-        request.two_frame_pipeline,
-        outer_cache.as_ref(),
-    );
+    let extension = if request.mode == "jpeg" { "jpg" } else { "gif" };
+    let temporary = temporary_path(&request.output, extension)?;
+    let result = if request.mode == "jpeg" {
+        image_encoder::encode(
+            renderer,
+            &temporary,
+            request.render_size,
+            request.output_size,
+            request.tilt_deg,
+            request.jpeg_quality,
+            outer_cache.as_ref(),
+        )
+    } else {
+        gif_encoder::encode(
+            renderer,
+            &temporary,
+            request.render_size,
+            request.output_size,
+            request.fps,
+            frame_count,
+            request.tilt_deg,
+            request.two_frame_pipeline,
+            outer_cache.as_ref(),
+        )
+    };
     if let Err(error) = result {
         let _ = fs::remove_file(&temporary);
         return Err(error);
@@ -321,10 +366,16 @@ fn run() -> Result<()> {
         outer_scene: args.outer_scene,
         outer_cache_dir: args.outer_cache_dir,
         outer_compression_level: args.outer_compression_level,
+        mode: args.mode,
+        jpeg_quality: args.jpeg_quality,
         prewarm_outer: args.prewarm_outer,
     };
     let mut cache = RendererCache::default();
-    let frame_count = (request.duration_ms * request.fps + 500) / 1000;
+    let frame_count = if request.mode == "jpeg" {
+        4
+    } else {
+        (request.duration_ms * request.fps + 500) / 1000
+    };
     let (load_ms, total_ms) = render_request(&request, &mut cache)?;
     eprintln!("native-renderer: frames={frame_count} load_ms={load_ms} total_ms={total_ms}");
     Ok(())

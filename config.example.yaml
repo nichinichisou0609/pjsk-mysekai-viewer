@@ -54,6 +54,9 @@ renderer:
   two_frame_pipeline: true
   indoor_render_size: 960
   indoor_output_size: 720
+  static_render_size: 1920
+  static_output_size: 3840
+  static_jpeg_quality: 90
   outer_prerender: true
   outer_prerender_regions: [cn, jp]
   outer_frame_cache_compression_level: 3
